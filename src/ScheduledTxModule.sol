@@ -15,7 +15,7 @@ contract ScheduledTxModule {
      * @dev Used to generate the struct hash for signature verification
      */
     bytes32 public immutable PERMIT_TYPEHASH = keccak256(
-        "ScheduledTxModule(address to,uint256 value,bytes data,uint256 nonce,uint64 executeAfter,uint64 deadline)"
+        "ScheduledTxModule(address safe,address to,uint256 value,bytes data,uint256 nonce,uint64 executeAfter,uint64 deadline)"
     );
 
     /**
@@ -36,6 +36,13 @@ contract ScheduledTxModule {
      * @param nonce The nonce that was cancelled
      */
     event Cancelled(address indexed safe, uint256 indexed nonce);
+
+    /**
+     * @notice Emitted when a scheduled transaction is executed
+     * @param safe The Safe that executed the scheduled transaction
+     * @param nonce The nonce of the executed scheduled transaction
+     */
+    event Executed(address indexed safe, uint256 indexed nonce);
 
     /**
      * @notice Thrown when attempting to execute a transaction after its deadline
@@ -67,7 +74,7 @@ contract ScheduledTxModule {
      * @dev The domain separator includes the contract name, version, chain ID, and address
      * @return The EIP-712 domain separator hash
      */
-    function getDomainSeparator() private view returns (bytes32) {
+    function getDomainSeparator() public view returns (bytes32) {
         return keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
@@ -115,15 +122,35 @@ contract ScheduledTxModule {
 
         nonces[safe][nonce] = true;
 
-        bytes32 signatureData = keccak256(abi.encode(PERMIT_TYPEHASH, to, value, data, nonce, executeAfter, deadline));
+        bytes memory encodedData = encodeScheduledTxData(safe, to, value, data, nonce, executeAfter, deadline);
 
-        bytes memory encodedData = abi.encodePacked("\x19\x01", getDomainSeparator(), signatureData);
+        ISafe(payable(safe)).checkSignatures(keccak256(encodedData), encodedData, signatures);
 
-        bytes32 hash = keccak256(encodedData);
-
-        ISafe(payable(safe)).checkSignatures(hash, encodedData, signatures);
-
+        // Operation is always CALL (0); DELEGATECALL is not supported.
         require(ISafe(payable(safe)).execTransactionFromModule(to, value, data, 0), ModuleTxFailed());
+
+        emit Executed(safe, nonce);
+    }
+
+    /**
+     * @notice Returns the EIP-712 hash that Safe owners sign to authorize a scheduled transaction
+     * @dev Lets off-chain signers check their hashing against the contract. Parameters match `execute`.
+     * @return The EIP-712 typed data hash
+     */
+    function getScheduledTxHash(
+        address safe,
+        address to,
+        uint256 value,
+        bytes memory data,
+        uint256 nonce,
+        uint64 executeAfter,
+        uint64 deadline
+    )
+        external
+        view
+        returns (bytes32)
+    {
+        return keccak256(encodeScheduledTxData(safe, to, value, data, nonce, executeAfter, deadline));
     }
 
     /**
@@ -137,5 +164,29 @@ contract ScheduledTxModule {
         require(nonces[msg.sender][nonce] == false, AlreadyExecuted());
         cancelled[msg.sender][nonce] = true;
         emit Cancelled(msg.sender, nonce);
+    }
+
+    /**
+     * @notice Encodes the EIP-712 pre-image (`0x1901 || domainSeparator || structHash`) of a scheduled transaction
+     * @dev The Safe address is part of the struct so a permit cannot be replayed on another Safe, and `data` is
+     * hashed as EIP-712 requires for dynamic `bytes`.
+     * @return The encoded pre-image, passed to `checkSignatures` for EIP-1271 contract owners
+     */
+    function encodeScheduledTxData(
+        address safe,
+        address to,
+        uint256 value,
+        bytes memory data,
+        uint256 nonce,
+        uint64 executeAfter,
+        uint64 deadline
+    )
+        private
+        view
+        returns (bytes memory)
+    {
+        bytes32 structHash =
+            keccak256(abi.encode(PERMIT_TYPEHASH, safe, to, value, keccak256(data), nonce, executeAfter, deadline));
+        return abi.encodePacked("\x19\x01", getDomainSeparator(), structHash);
     }
 }
